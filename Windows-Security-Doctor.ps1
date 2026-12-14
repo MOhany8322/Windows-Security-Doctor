@@ -27,7 +27,7 @@
 
 .NOTES
     Project : Windows Security Doctor
-    Version : 2.0.0
+    Version : 2.1.0
     License : MIT
     Requires: Windows PowerShell 5.1+ or PowerShell 7+ on Windows
 #>
@@ -641,29 +641,141 @@ function Test-UacAndAccounts {
 function Test-WindowsUpdates {
     <#
     .SYNOPSIS
-        [5/11] Checks the most recent installed Windows Update via Get-HotFix.
+        [5/11] Checks the most recent installed Windows Update across Get-HotFix, CBS servicing records, Windows Update registry, and Event Log.
     #>
     Write-SectionHeader -Index 5 -Total 11 -Title 'Windows Updates'
 
-    $updDays = -1
+    # Report OS build & UBR for patch-level context
     try {
-        # Note: Get-HotFix queries Win32_QuickFixEngineering (QFE/LCU entries) and may not reflect every servicing stack or feature update
-        $latest = Get-HotFix -ErrorAction Stop |
-            Where-Object { $_.InstalledOn } |
-            Sort-Object -Property InstalledOn -Descending |
-            Select-Object -First 1
-
-        if ($null -ne $latest) {
-            $updDays = [int]((Get-Date) - $latest.InstalledOn).TotalDays
-            $level = if ($updDays -gt 60) { 'WARN' } else { 'OK' }
-            Write-StatusLine -Level $level -Message ('Latest Installed Update   : {0} on {1:yyyy-MM-dd} ({2} day(s) ago)' -f $latest.HotFixID, $latest.InstalledOn, $updDays)
-        }
-        else {
-            Write-StatusLine -Level 'INFO' -Message 'Latest Installed Update   : None found (days=-1)'
+        $cv = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        if (-not [string]::IsNullOrWhiteSpace($cv.CurrentBuild)) {
+            $ubrText = if ($null -ne $cv.UBR) { '.' + $cv.UBR } else { '' }
+            $dispText = if (-not [string]::IsNullOrWhiteSpace($cv.DisplayVersion)) { ' ({0})' -f $cv.DisplayVersion } else { '' }
+            Write-StatusLine -Level 'INFO' -Message ('OS Build / UBR            : {0}{1}{2}' -f $cv.CurrentBuild, $ubrText, $dispText)
         }
     }
     catch {
-        Write-StatusLine -Level 'INFO' -Message 'Latest Installed Update   : Query unavailable (days=-1)'
+        # Ignore if CurrentVersion registry read is restricted
+    }
+
+    $candidates = [System.Collections.Generic.List[pscustomobject]]::new()
+    $now = Get-Date
+    $minValidDate = [datetime]'2000-01-01'
+
+    # 1. Classic QFE records via Get-HotFix
+    try {
+        $latestQfe = Get-HotFix -ErrorAction Stop |
+            Where-Object { $_.InstalledOn -and $_.InstalledOn -gt $minValidDate -and $_.InstalledOn -le $now.AddDays(1) } |
+            Sort-Object -Property InstalledOn -Descending |
+            Select-Object -First 1
+
+        if ($null -ne $latestQfe) {
+            $candidates.Add([pscustomobject]@{
+                Date   = [datetime]$latestQfe.InstalledOn
+                Label  = $latestQfe.HotFixID
+                Source = 'Get-HotFix'
+            })
+        }
+    }
+    catch {
+        # Fallback sources below handle environments where WMI/QFE is incomplete or unavailable
+    }
+
+    # 2. Component Based Servicing (CBS) installed RollupFix / ServicingStack packages
+    try {
+        $cbsPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'
+        if (Test-Path -LiteralPath $cbsPath) {
+            $cbsPackages = Get-ChildItem -LiteralPath $cbsPath -ErrorAction Stop |
+                Where-Object { $_.PSChildName -match '^Package_for_(RollupFix|ServicingStack)' }
+
+            foreach ($pkg in $cbsPackages) {
+                $props = Get-ItemProperty -LiteralPath $pkg.PSPath -ErrorAction SilentlyContinue
+                if ($null -eq $props) { continue }
+                # CurrentState 112 (0x70) = Installed
+                if ([int]$props.CurrentState -ne 112) { continue }
+                if ($null -ne $props.InstallTimeHigh -and $null -ne $props.InstallTimeLow) {
+                    try {
+                        $hi = [int64][uint32]$props.InstallTimeHigh
+                        $lo = [int64][uint32]$props.InstallTimeLow
+                        $ft = ($hi -shl 32) -bor $lo
+                        if ($ft -gt 0) {
+                            $dt = [datetime]::FromFileTime($ft)
+                            if ($dt -gt $minValidDate -and $dt -le $now.AddDays(1)) {
+                                $shortPkg = ($pkg.PSChildName -replace '~31bf3856ad364e35~[^~]+~~', ' ')
+                                $candidates.Add([pscustomobject]@{
+                                    Date   = $dt
+                                    Label  = $shortPkg
+                                    Source = 'CBS Servicing'
+                                })
+                            }
+                        }
+                    }
+                    catch {
+                        # Ignore malformed FILETIME entries
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        # Ignore if CBS registry hive is restricted
+    }
+
+    # 3. Windows Update Auto Update LastSuccessTime registry value
+    try {
+        $wuRegPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\Results\Install'
+        if (Test-Path -LiteralPath $wuRegPath) {
+            $wuReg = Get-ItemProperty -LiteralPath $wuRegPath -ErrorAction Stop
+            $parsedDt = [datetime]::MinValue
+            if (-not [string]::IsNullOrWhiteSpace($wuReg.LastSuccessTime) -and [datetime]::TryParse($wuReg.LastSuccessTime, [ref]$parsedDt)) {
+                if ($parsedDt -gt $minValidDate -and $parsedDt -le $now.AddDays(1)) {
+                    $candidates.Add([pscustomobject]@{
+                        Date   = $parsedDt
+                        Label  = 'Windows Update Install'
+                        Source = 'WU Registry'
+                    })
+                }
+            }
+        }
+    }
+    catch {
+        # Ignore if WU registry key is unavailable
+    }
+
+    # 4. WindowsUpdateClient Operational Event Log (Event ID 19 = Installation Successful, excluding Defender definitions)
+    try {
+        $wuEvents = @(
+            Get-WinEvent -FilterHashtable @{
+                LogName = 'Microsoft-Windows-WindowsUpdateClient/Operational'
+                Id      = 19
+            } -MaxEvents 20 -ErrorAction Stop
+        )
+        foreach ($ev in $wuEvents) {
+            if ($ev.Message -and $ev.Message -notmatch 'Security Intelligence Update|Definition Update|Windows Defender') {
+                if ($ev.TimeCreated -gt $minValidDate -and $ev.TimeCreated -le $now.AddDays(1)) {
+                    $candidates.Add([pscustomobject]@{
+                        Date   = [datetime]$ev.TimeCreated
+                        Label  = 'WU Client Event 19'
+                        Source = 'Event Log'
+                    })
+                    break
+                }
+            }
+        }
+    }
+    catch {
+        # Ignore if WindowsUpdateClient log is unavailable or restricted
+    }
+
+    $updDays = -1
+    if ($candidates.Count -gt 0) {
+        $best = $candidates | Sort-Object -Property Date -Descending | Select-Object -First 1
+        $updDays = [Math]::Max(0, [int]($now - $best.Date).TotalDays)
+        $level = if ($updDays -gt 60) { 'WARN' } else { 'OK' }
+        Write-StatusLine -Level $level -Message ('Latest Installed Update   : {0} on {1:yyyy-MM-dd} ({2} day(s) ago via {3})' -f $best.Label, $best.Date, $updDays, $best.Source)
+    }
+    else {
+        Write-StatusLine -Level 'INFO' -Message 'Latest Installed Update   : Query unavailable across QFE/CBS/WU sources (days=-1)'
     }
 
     return [pscustomobject]@{
@@ -751,9 +863,9 @@ function Test-BitLockerStatus {
 function Test-AutoRunAndWinRM {
     <#
     .SYNOPSIS
-        [7/11] Checks NoDriveTypeAutoRun (HKLM & HKCU) and WinRM service / listening ports 5985 & 5986.
+        [7/11] Checks AutoRun, WinRM, LSA Protection (RunAsPPL), PowerShell Script Block Logging, and LLMNR/NetBIOS hardening.
     #>
-    Write-SectionHeader -Index 7 -Total 11 -Title 'Hardening - AutoRun/AutoPlay & WinRM'
+    Write-SectionHeader -Index 7 -Total 11 -Title 'Hardening - Policy, LSA, Logging & Name Resolution'
 
     $hklmVal = -1
     $hkcuVal = $null
@@ -819,9 +931,143 @@ function Test-AutoRunAndWinRM {
         }
     }
 
+    # LSA Protection (RunAsPPL): 1 = Enabled (UEFI lock), 2 = Enabled (no UEFI lock), 0 = Disabled, -1 = Unavailable
+    $lsaPpl = -1
+    try {
+        $lsaProps = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction Stop
+        if ($null -ne $lsaProps.RunAsPPL) {
+            $lsaPpl = [int]$lsaProps.RunAsPPL
+        }
+        elseif ($null -ne $lsaProps.RunAsPPLBoot) {
+            $lsaPpl = [int]$lsaProps.RunAsPPLBoot
+        }
+        else {
+            $lsaPpl = 0
+        }
+    }
+    catch {
+        $lsaPpl = -1
+    }
+
+    if ($lsaPpl -in @(1, 2)) {
+        $modeText = if ($lsaPpl -eq 1) { 'Enabled with UEFI lock' } else { 'Enabled without UEFI lock' }
+        Write-StatusLine -Level 'OK' -Message ('LSA Protection (RunAsPPL) : {0} (RunAsPPL={1})' -f $modeText, $lsaPpl)
+    }
+    elseif ($lsaPpl -eq 0) {
+        Write-StatusLine -Level 'WARN' -Message 'LSA Protection (RunAsPPL) : Disabled or not configured'
+    }
+    else {
+        Write-StatusLine -Level 'INFO' -Message 'LSA Protection (RunAsPPL) : Query unavailable'
+    }
+
+    # PowerShell Script Block Logging: 1 = Enabled, 0 = Disabled/not configured, -1 = Query unavailable
+    $sblEnabled = -1
+    try {
+        $sblPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging'
+        if (Test-Path -LiteralPath $sblPath -ErrorAction Stop) {
+            $sblProps = Get-ItemProperty -LiteralPath $sblPath -ErrorAction Stop
+            if ($null -ne $sblProps.EnableScriptBlockLogging) {
+                $sblEnabled = [int]$sblProps.EnableScriptBlockLogging
+            }
+            else {
+                $sblEnabled = 0
+            }
+        }
+        else {
+            # Verify parent policy hive is readable before treating absence as disabled
+            Get-Item -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows' -ErrorAction Stop | Out-Null
+            $sblEnabled = 0
+        }
+    }
+    catch {
+        $sblEnabled = -1
+    }
+
+    if ($sblEnabled -eq 1) {
+        Write-StatusLine -Level 'OK' -Message 'PS Script Block Logging   : Enabled (EnableScriptBlockLogging=1)'
+    }
+    elseif ($sblEnabled -eq 0) {
+        Write-StatusLine -Level 'WARN' -Message 'PS Script Block Logging   : Disabled or not configured'
+    }
+    else {
+        Write-StatusLine -Level 'INFO' -Message 'PS Script Block Logging   : Query unavailable'
+    }
+
+    # LLMNR hardening: EnableMulticast=0 disables LLMNR; missing or 1 means LLMNR is enabled
+    $llmnrMulticast = -1
+    try {
+        $dnsPolPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+        if (Test-Path -LiteralPath $dnsPolPath -ErrorAction Stop) {
+            $dnsProps = Get-ItemProperty -LiteralPath $dnsPolPath -ErrorAction Stop
+            if ($null -ne $dnsProps.EnableMulticast) {
+                $llmnrMulticast = [int]$dnsProps.EnableMulticast
+            }
+            else {
+                $llmnrMulticast = 1
+            }
+        }
+        else {
+            Get-Item -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT' -ErrorAction Stop | Out-Null
+            $llmnrMulticast = 1
+        }
+    }
+    catch {
+        $llmnrMulticast = -1
+    }
+
+    if ($llmnrMulticast -eq 0) {
+        Write-StatusLine -Level 'OK' -Message 'LLMNR (EnableMulticast)   : Disabled (hardened, EnableMulticast=0)'
+    }
+    elseif ($llmnrMulticast -ge 1) {
+        Write-StatusLine -Level 'WARN' -Message 'LLMNR (EnableMulticast)   : Enabled / not disabled by policy'
+    }
+    else {
+        Write-StatusLine -Level 'INFO' -Message 'LLMNR (EnableMulticast)   : Query unavailable'
+    }
+
+    # NetBIOS over TCP/IP (NBT-NS) interface inspection: 2 = Disabled, 0 = DHCP/Default, 1 = Explicitly Enabled
+    $netbiosExplicitEnabled = 0
+    $netbiosDhcpDefault = 0
+    $netbiosTotal = 0
+    try {
+        $netbtPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
+        if (Test-Path -LiteralPath $netbtPath -ErrorAction Stop) {
+            $ifaces = @(Get-ChildItem -LiteralPath $netbtPath -ErrorAction Stop)
+            foreach ($iface in $ifaces) {
+                $ip = Get-ItemProperty -LiteralPath $iface.PSPath -ErrorAction SilentlyContinue
+                if ($null -ne $ip -and $null -ne $ip.NetbiosOptions) {
+                    $netbiosTotal++
+                    $opt = [int]$ip.NetbiosOptions
+                    if ($opt -eq 1) { $netbiosExplicitEnabled++ }
+                    elseif ($opt -eq 0) { $netbiosDhcpDefault++ }
+                }
+            }
+        }
+    }
+    catch {
+        $netbiosTotal = 0
+    }
+
+    if ($netbiosTotal -eq 0) {
+        Write-StatusLine -Level 'INFO' -Message 'NetBIOS over TCP/IP       : Query unavailable'
+    }
+    elseif ($netbiosExplicitEnabled -gt 0) {
+        Write-StatusLine -Level 'WARN' -Message ('NetBIOS over TCP/IP       : Explicitly enabled on {0}/{1} interface(s) (NetbiosOptions=1)' -f $netbiosExplicitEnabled, $netbiosTotal)
+    }
+    elseif ($netbiosDhcpDefault -gt 0) {
+        Write-StatusLine -Level 'INFO' -Message ('NetBIOS over TCP/IP       : Default/DHCP on {0}/{1} interface(s) (set 2 to disable)' -f $netbiosDhcpDefault, $netbiosTotal)
+    }
+    else {
+        Write-StatusLine -Level 'OK' -Message ('NetBIOS over TCP/IP       : Disabled on all {0} interface(s) (NetbiosOptions=2)' -f $netbiosTotal)
+    }
+
     return [pscustomobject]@{
-        AutoRunHklm = $hklmVal
-        WinRmActive = $winrmActive
+        AutoRunHklm            = $hklmVal
+        WinRmActive            = $winrmActive
+        LsaRunAsPpl            = $lsaPpl
+        ScriptBlockLogging     = $sblEnabled
+        LlmnrEnableMulticast   = $llmnrMulticast
+        NetbiosExplicitEnabled = $netbiosExplicitEnabled
     }
 }
 
@@ -1171,6 +1417,10 @@ function Invoke-AnalysisAndScoring {
         D_BL    = 0
         D_AR    = 0
         D_WINRM = 0
+        D_LSA   = 0
+        D_SBL   = 0
+        D_LLMNR = 0
+        D_NBT   = 0
     }
 
     # Track issues via an explicit local counter; helper returns 1 so callers increment $issues cleanly
@@ -1271,6 +1521,26 @@ function Invoke-AnalysisAndScoring {
     if ($Audit.Hardening.WinRmActive -eq 1) {
         $issues += & $addFinding 'WARN' 'WinRM is active or listening on ports 5985/5986. Source: WinRM.'
         $deductions.D_WINRM = 10
+    }
+
+    if ($Audit.Hardening.LsaRunAsPpl -eq 0) {
+        $issues += & $addFinding 'WARN' 'LSA Protection (RunAsPPL) is disabled or not configured. Source: LSA.'
+        $deductions.D_LSA = 5
+    }
+
+    if ($Audit.Hardening.ScriptBlockLogging -eq 0) {
+        $issues += & $addFinding 'WARN' 'PowerShell Script Block Logging is disabled or not configured. Source: PowerShell Policy.'
+        $deductions.D_SBL = 5
+    }
+
+    if ($Audit.Hardening.LlmnrEnableMulticast -ge 1) {
+        $issues += & $addFinding 'WARN' 'LLMNR is enabled (EnableMulticast not set to 0). Source: DNS Client Policy.'
+        $deductions.D_LLMNR = 5
+    }
+
+    if ($Audit.Hardening.NetbiosExplicitEnabled -gt 0) {
+        $issues += & $addFinding 'WARN' ("NetBIOS over TCP/IP is explicitly enabled on {0} interface(s). Source: NetBT Interfaces." -f $Audit.Hardening.NetbiosExplicitEnabled)
+        $deductions.D_NBT = 5
     }
 
     $scoreBefore = Get-ComputedScore -Deductions $deductions
@@ -1528,6 +1798,64 @@ function Invoke-Remediation {
         }
     }
 
+    # 8. PowerShell Script Block Logging
+    if ($Deductions.D_SBL -gt 0) {
+        if (Read-YesNo -Prompt 'Enable PowerShell Script Block Logging (EnableScriptBlockLogging=1)?') {
+            try {
+                $sblPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging'
+                if (-not (Test-Path -LiteralPath $sblPath)) {
+                    New-Item -Path $sblPath -Force | Out-Null
+                }
+                Set-ItemProperty -LiteralPath $sblPath -Name 'EnableScriptBlockLogging' -Value 1 -Type DWord -ErrorAction Stop
+                $afterSbl = [int](Get-ItemProperty -LiteralPath $sblPath -ErrorAction Stop).EnableScriptBlockLogging
+                Write-StatusLine -Level $(if ($afterSbl -eq 1) { 'OK' } else { 'WARN' }) -Message ('[FIX] EnableScriptBlockLogging: Before=0 -> After={0}' -f $afterSbl)
+                if ($afterSbl -eq 1) {
+                    $Deductions.D_SBL = 0
+                    $fixed++
+                }
+                else {
+                    $pending++
+                }
+            }
+            catch {
+                Write-StatusLine -Level 'WARN' -Message ('Failed to enable PowerShell Script Block Logging: {0}' -f $_.Exception.Message)
+                $pending++
+            }
+        }
+        else {
+            $pending++
+        }
+    }
+
+    # 9. LLMNR Hardening (Disable Multicast Name Resolution)
+    if ($Deductions.D_LLMNR -gt 0) {
+        if (Read-YesNo -Prompt 'Disable LLMNR via DNS Client policy (set EnableMulticast=0)?' -Note 'Recommended on untrusted networks to mitigate LLMNR spoofing.') {
+            try {
+                $dnsPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+                if (-not (Test-Path -LiteralPath $dnsPath)) {
+                    New-Item -Path $dnsPath -Force | Out-Null
+                }
+                Set-ItemProperty -LiteralPath $dnsPath -Name 'EnableMulticast' -Value 0 -Type DWord -ErrorAction Stop
+                $afterLlmnr = [int](Get-ItemProperty -LiteralPath $dnsPath -ErrorAction Stop).EnableMulticast
+                Write-StatusLine -Level $(if ($afterLlmnr -eq 0) { 'OK' } else { 'WARN' }) -Message ('[FIX] LLMNR EnableMulticast: Before=1 -> After={0} (Disabled)' -f $afterLlmnr)
+                if ($afterLlmnr -eq 0) {
+                    $Deductions.D_LLMNR = 0
+                    $fixed++
+                }
+                else {
+                    $pending++
+                }
+            }
+            catch {
+                Write-StatusLine -Level 'WARN' -Message ('Failed to disable LLMNR: {0}' -f $_.Exception.Message)
+                $pending++
+            }
+        }
+        else {
+            $pending++
+        }
+    }
+
     # Manual / UI Advisories
     $advisoryPending = Write-Advisories -Deductions $Deductions -AllowLaunch:$true
     $pending += $advisoryPending
@@ -1569,6 +1897,14 @@ function Write-Advisories {
         Write-StatusLine -Level 'INFO' -Message 'Advisory: Enable BitLocker on Drive C: via Control Panel -> BitLocker Drive Encryption (back up your recovery key first).'
         $advCount++
     }
+    if ($Deductions.D_LSA -gt 0) {
+        Write-StatusLine -Level 'INFO' -Message 'Advisory: Enable LSA Protection (RunAsPPL) via Windows Security -> Device security -> Core isolation -> Local Security Authority protection (requires reboot).'
+        $advCount++
+    }
+    if ($Deductions.D_NBT -gt 0) {
+        Write-StatusLine -Level 'INFO' -Message 'Advisory: Disable NetBIOS over TCP/IP in Network Adapter -> IPv4 -> Advanced -> WINS for interfaces that do not require legacy NetBIOS.'
+        $advCount++
+    }
     if ($Deductions.D_UPD -gt 0) {
         Write-StatusLine -Level 'INFO' -Message 'Advisory: Open Windows Settings -> Windows Update to install pending cumulative and security updates.'
         if ($AllowLaunch -and (Read-YesNo -Prompt 'Open Windows Update settings page now?')) {
@@ -1607,7 +1943,7 @@ function Invoke-WindowsSecurityDoctor {
         $resolvedReport = Resolve-ReportFilePath -CustomPath $ReportPath
         $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 
-        Write-Banner -Title 'WINDOWS SECURITY DOCTOR' -Badge '[STEP 1: READ-ONLY AUDIT]' -Subtitle 'Nothing will be changed during this step' -Details '11-Point Local Security Audit, Scoring & Triage (v2.0)' -BorderColor Cyan -BadgeColor Yellow
+        Write-Banner -Title 'WINDOWS SECURITY DOCTOR' -Badge '[STEP 1: READ-ONLY AUDIT]' -Subtitle 'Nothing will be changed during this step' -Details '11-Point Local Security Audit, Scoring & Triage (v2.1.0)' -BorderColor Cyan -BadgeColor Yellow
 
         Write-StatusLine -Level 'INFO' -Message ('Generated Time            : {0}' -f $timestamp)
         Write-StatusLine -Level $(if ($isAdmin) { 'OK' } else { 'WARN' }) -Message ('Administrator Privileges  : {0}' -f $(if ($isAdmin) { 'Yes (Elevated)' } else { 'No (Standard User - read-only mode)' }))
@@ -1693,6 +2029,9 @@ function Invoke-WindowsSecurityDoctor {
     }
 }
 
-Invoke-WindowsSecurityDoctor
+# Guard entry point so automated tests can dot-source functions safely
+if ($MyInvocation.InvocationName -ne '.') {
+    Invoke-WindowsSecurityDoctor
+}
 
 #endregion
