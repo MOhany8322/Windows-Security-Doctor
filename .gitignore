@@ -1,14 +1,17 @@
-# Generated audit reports
+# Generated audit reports and logs
 SecurityDoctor_Report.txt
 *_Report.txt
 *.log
 
-# OS & editor files
+# Temporary and backup files
+*.bak
+*.ps1.bak
+*.tmp
+*.swp
+
+# OS and IDE artifacts
 Thumbs.db
 desktop.ini
 .DS_Store
 .vscode/
 .idea/
-*.swp
-*.tmp
-*.bak

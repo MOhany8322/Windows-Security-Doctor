@@ -139,9 +139,10 @@ function Write-Banner {
         [ConsoleColor]$BadgeColor = [ConsoleColor]::Yellow
     )
 
+    # Ensure UTF-8 console output so the shield emoji renders cleanly across hosts
     try {
-        $global:OutputEncoding = [System.Text.Encoding]::UTF8
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        $global:OutputEncoding = [System.Text.Encoding]::UTF8
     }
     catch {
         # Ignore in restricted hosts where OutputEncoding cannot be changed
@@ -153,7 +154,7 @@ function Write-Banner {
     $innerWidth = $script:DividerWidth - 4
     $innerRule = '-' * $innerWidth
 
-    # Shield emoji + 2 trailing spaces = 4-column prefix before the title
+    # 2-column emoji + 2 trailing spaces = 4-column prefix before the title inside the 70-char inner rule
     $prefixCellWidth = 4
     $titleAreaWidth = $innerWidth - $prefixCellWidth
 
@@ -422,11 +423,13 @@ function Test-AntivirusStatus {
         }
         else {
             foreach ($av in $avs) {
+                # Bit 0x1000 in SecurityCenter2 productState indicates an active/enabled AV product
                 $isEnabled = (($av.productState -band 0x1000) -ne 0)
                 $stateText = if ($isEnabled) { 'Enabled' } else { 'Disabled/Passive' }
                 $level = if ($isEnabled) { 'OK' } else { 'INFO' }
                 Write-StatusLine -Level $level -Message ('Registered Antivirus      : {0} [{1}]' -f $av.displayName, $stateText)
 
+                # Track non-Defender enabled AV so Defender's passive state is not flagged as a risk
                 if ($isEnabled -and ($av.displayName -notmatch 'Windows Defender|Microsoft Defender')) {
                     $tpAvActive = $true
                 }
@@ -644,6 +647,7 @@ function Test-WindowsUpdates {
 
     $updDays = -1
     try {
+        # Note: Get-HotFix queries Win32_QuickFixEngineering (QFE/LCU entries) and may not reflect every servicing stack or feature update
         $latest = Get-HotFix -ErrorAction Stop |
             Where-Object { $_.InstalledOn } |
             Sort-Object -Property InstalledOn -Descending |
@@ -685,6 +689,7 @@ function Test-BitLockerStatus {
         $edition = 'Unknown'
     }
 
+    # Windows Core/Home editions do not include full BitLocker management; avoid penalizing them
     $supported = ($edition -notmatch '^(Core|Home)')
     $state = -1
 
@@ -701,6 +706,7 @@ function Test-BitLockerStatus {
         }
     }
     catch {
+        # Fallback to Shell.Application extended property (1/3/6 = protected, 5 = suspended, 2 = unencrypted)
         try {
             $shell = New-Object -ComObject Shell.Application
             $sp = $shell.NameSpace('C:\').Self.ExtendedProperty('System.Volume.BitLockerProtection')
@@ -1167,14 +1173,13 @@ function Invoke-AnalysisAndScoring {
         D_WINRM = 0
     }
 
+    # Track issues via an explicit local counter; helper returns 1 so callers increment $issues cleanly
     $issues = 0
-
     $addFinding = {
         param([string]$Level, [string]$Text)
-        $script:__findingCounter++
-        Write-StatusLine -Level $Level -Message $Text
+        [void](Write-StatusLine -Level $Level -Message $Text)
+        return 1
     }
-    $script:__findingCounter = 0
 
     # Antivirus & signature evaluation (avoid penalizing Defender when active third-party AV manages protection)
     $av = $Audit.Antivirus
@@ -1186,89 +1191,88 @@ function Invoke-AnalysisAndScoring {
             Write-StatusLine -Level 'INFO' -Message 'Windows Defender AM service is passive due to active third-party AV (no penalty).'
         }
         elseif ($av.SignatureAgeDays -gt 7) {
-            & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
+            $issues += & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
             $deductions.D_SIG = 10
         }
     }
     elseif ($av.AvCount -gt 1) {
         if ($av.RealTimeEnabled -eq 0) {
-            & $addFinding 'ALERT' 'Real-time protection appears OFF across installed antivirus products.'
+            $issues += & $addFinding 'ALERT' 'Real-time protection appears OFF across installed antivirus products.'
             $deductions.D_AV = 30
         }
         elseif ($av.SignatureAgeDays -gt 7) {
-            & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
+            $issues += & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
             $deductions.D_SIG = 10
         }
     }
     else {
         if ($av.RealTimeEnabled -eq 0) {
-            & $addFinding 'ALERT' 'Real-time protection is OFF. Source: Windows Defender.'
+            $issues += & $addFinding 'ALERT' 'Real-time protection is OFF. Source: Windows Defender.'
             $deductions.D_AV = 30
         }
         if ($av.SignatureAgeDays -gt 7) {
-            & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
+            $issues += & $addFinding 'WARN' ("Antivirus signatures are {0} days old. Source: Windows Defender." -f $av.SignatureAgeDays)
             $deductions.D_SIG = 10
         }
     }
 
     if ($Audit.Firewall.DisabledProfileCount -gt 0) {
         $cnt = $Audit.Firewall.DisabledProfileCount
-        & $addFinding 'ALERT' ("Firewall is OFF on {0} profile(s). Source: Windows Firewall." -f $cnt)
+        $issues += & $addFinding 'ALERT' ("Firewall is OFF on {0} profile(s). Source: Windows Firewall." -f $cnt)
         $deductions.D_FW = $cnt * 10
     }
 
     if ($Audit.RemoteAccess.RdpDeny -eq 0) {
-        & $addFinding 'WARN' 'Remote Desktop is enabled. Source: Windows settings.'
+        $issues += & $addFinding 'WARN' 'Remote Desktop is enabled. Source: Windows settings.'
         $deductions.D_RDP = 15
     }
 
     if ($Audit.RemoteAccess.Smb1 -eq 1) {
-        & $addFinding 'ALERT' 'SMBv1 legacy protocol is enabled. Source: Windows features.'
+        $issues += & $addFinding 'ALERT' 'SMBv1 legacy protocol is enabled. Source: Windows features.'
         $deductions.D_SMB = 15
     }
 
     if ($Audit.Accounts.UacEnabled -eq 0) {
-        & $addFinding 'ALERT' 'UAC is turned off. Source: Windows settings.'
+        $issues += & $addFinding 'ALERT' 'UAC is turned off. Source: Windows settings.'
         $deductions.D_UAC = 20
     }
 
     if ($Audit.Accounts.GuestEnabled -eq 1) {
-        & $addFinding 'WARN' 'Guest account is enabled. Source: Accounts.'
+        $issues += & $addFinding 'WARN' 'Guest account is enabled. Source: Accounts.'
         $deductions.D_GUEST = 5
     }
 
     if ($Audit.Updates.DaysSinceLastUpdate -gt 60) {
-        & $addFinding 'WARN' ("No Windows update installed for {0} days. Source: Windows Update." -f $Audit.Updates.DaysSinceLastUpdate)
+        $issues += & $addFinding 'WARN' ("No Windows update installed for {0} days. Source: Windows Update." -f $Audit.Updates.DaysSinceLastUpdate)
         $deductions.D_UPD = 15
     }
 
     if ($Audit.Accounts.AdminCount -gt 2) {
-        & $addFinding 'WARN' ("More than 2 administrator accounts: {0}. Source: Accounts." -f $Audit.Accounts.AdminCount)
+        $issues += & $addFinding 'WARN' ("More than 2 administrator accounts: {0}. Source: Accounts." -f $Audit.Accounts.AdminCount)
         $deductions.D_ADM = 5
     }
 
     if ($Audit.BitLocker.Supported) {
         if ($Audit.BitLocker.State -eq 0) {
-            & $addFinding 'WARN' ("Drive C: is not BitLocker encrypted on supported edition ({0}). Source: BitLocker." -f $Audit.BitLocker.Edition)
+            $issues += & $addFinding 'WARN' ("Drive C: is not BitLocker encrypted on supported edition ({0}). Source: BitLocker." -f $Audit.BitLocker.Edition)
             $deductions.D_BL = 10
         }
         elseif ($Audit.BitLocker.State -eq 2) {
-            & $addFinding 'WARN' ("Drive C: BitLocker protection is suspended ({0}). Source: BitLocker." -f $Audit.BitLocker.Edition)
+            $issues += & $addFinding 'WARN' ("Drive C: BitLocker protection is suspended ({0}). Source: BitLocker." -f $Audit.BitLocker.Edition)
             $deductions.D_BL = 10
         }
     }
 
     if ($Audit.Hardening.AutoRunHklm -ne 255) {
-        & $addFinding 'WARN' ("AutoRun/AutoPlay is not disabled for all drives (NoDriveTypeAutoRun={0}). Source: Explorer Policy." -f $Audit.Hardening.AutoRunHklm)
+        $issues += & $addFinding 'WARN' ("AutoRun/AutoPlay is not disabled for all drives (NoDriveTypeAutoRun={0}). Source: Explorer Policy." -f $Audit.Hardening.AutoRunHklm)
         $deductions.D_AR = 5
     }
 
     if ($Audit.Hardening.WinRmActive -eq 1) {
-        & $addFinding 'WARN' 'WinRM is active or listening on ports 5985/5986. Source: WinRM.'
+        $issues += & $addFinding 'WARN' 'WinRM is active or listening on ports 5985/5986. Source: WinRM.'
         $deductions.D_WINRM = 10
     }
 
-    $issues = $script:__findingCounter
     $scoreBefore = Get-ComputedScore -Deductions $deductions
 
     Write-PlainLine ''

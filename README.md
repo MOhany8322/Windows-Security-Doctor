@@ -2,7 +2,9 @@
 
 A clean, self-contained PowerShell security posture auditor, heuristic scorer, persistence triage tool, and interactive remediation utility for Windows.
 
-`Windows-Security-Doctor.ps1` runs an **11-step read-only audit** first—making zero system changes—and computes a **0–100 heuristic security score**. When run as **Administrator**, it offers explicit `[Y/N]` confirmation prompts to remediate common misconfigurations and exports a full UTF-8 report to your Desktop (`SecurityDoctor_Report.txt`).
+`Windows-Security-Doctor.ps1` is the **primary tool** in this repository. It runs an **11-step read-only audit** first—making zero system changes—and computes a **0–100 heuristic security score**. When run as **Administrator**, it offers explicit `[Y/N]` confirmation prompts to remediate common misconfigurations and exports a full UTF-8 (with BOM) report to your Desktop (`SecurityDoctor_Report.txt`).
+
+> **Legacy Script:** The original batch implementation is preserved at [`legacy/security check.bat`](legacy/security%20check.bat) for historical reference only. New checks, scoring fixes, and improvements are maintained exclusively in `Windows-Security-Doctor.ps1`.
 
 ---
 
@@ -62,6 +64,8 @@ A clean, self-contained PowerShell security posture auditor, heuristic scorer, p
 
 ## Audit Checks & Heuristic Scoring
 
+> **Scoring Note:** The `0–100` score is a **heuristic guide** for quick local posture triage—it is **not** a formal CIS Benchmark, NIST framework assessment, or compliance audit.
+
 Starting from **100**, deductions are applied for detected risks (clamped at `0`):
 
 | Section | Check | Deduction | Interactive Fix Available |
@@ -82,6 +86,16 @@ Starting from **100**, deductions are applied for detected risks (clamped at `0`
 | `[9/11]` | Top 5 Processes by Established TCP Connections | Informational | — |
 | `[10/11]` | Persistence & Event Triage (`Run`, Tasks/Services, Defender, `4625`) | Triage warning | Manual review |
 | `[11/11]` | Findings Summary, Before/After Score Bars & Report Export | Summary | — |
+
+### Technical Notes
+
+- **Windows Updates (`Get-HotFix` vs. Cumulative Updates):** Check `[5/11]` uses `Get-HotFix` (`Win32_QuickFixEngineering`) to inspect the most recent installed hotfix date. Because Windows servicing does not always surface every feature update, servicing stack update, or out-of-band cumulative update uniformly via `Get-HotFix`, a `> 60 days` warning should be cross-checked in **Settings → Windows Update** before treating the host as unpatched.
+
+---
+
+## Disclaimer
+
+This tool is provided for local security visibility and system hygiene. All audit checks (`[1/11]`–`[11/11]`) are read-only, and automated remediation actions are **only** applied when running as **Administrator** and after **explicit `[Y/N]` user confirmation** for each item. Any configuration, registry, firewall, or service changes applied during remediation are performed at the user's own responsibility—always review each prompt carefully (for example, disabling RDP or WinRM if you rely on remote management, and backing up BitLocker recovery keys before enabling encryption).
 
 ---
 
